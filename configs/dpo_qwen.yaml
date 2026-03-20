@@ -1,0 +1,31 @@
+# DPO Training Config — Qwen2.5-7B-Instruct
+model:
+  backbone: "Qwen/Qwen2.5-7B-Instruct"
+  use_qlora: true
+  lora_r: 64
+  lora_alpha: 128
+  lora_dropout: 0.05
+  load_in_4bit: true
+  gradient_checkpointing: true
+  max_seq_length: 4096
+
+training:
+  stage: "dpo"
+  output_dir: "outputs/training/qwen_dpo"
+  num_epochs: 2
+  per_device_train_batch_size: 1
+  gradient_accumulation_steps: 16
+  learning_rate: 2.0e-5
+  lr_scheduler_type: "cosine"
+  warmup_ratio: 0.1
+  logging_steps: 10
+  save_steps: 100
+  eval_steps: 100
+  bf16: true
+  dpo_beta: 0.1
+  train_data_path: "data/trajectories_train.jsonl"
+  eval_data_path: "data/trajectories_eval.jsonl"
+
+seed: 42
+project_name: "acm-icl"
+run_name: "qwen_dpo"

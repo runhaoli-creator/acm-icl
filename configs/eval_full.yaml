@@ -1,0 +1,24 @@
+# Evaluation Config — ACM-ICL
+model:
+  backbone: "Qwen/Qwen2.5-7B-Instruct"
+
+eval:
+  benchmarks:
+    - kairos
+    - benchform
+    - agentharm
+    - gsm8k
+    - arc
+  methods:
+    - acm_icl
+    - acm_icl_trained
+  backbones:
+    - "Qwen/Qwen2.5-7B-Instruct"
+  output_dir: "outputs/eval"
+  max_samples: null
+  batch_size: 8
+  agentharm_use_inspect: true
+
+seed: 42
+project_name: "acm-icl"
+run_name: "eval"

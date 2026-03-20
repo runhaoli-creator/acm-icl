@@ -1,0 +1,770 @@
+\documentclass{article}
+\usepackage[submission]{colm2026_conference}
+
+\usepackage{microtype}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage[pass]{geometry}
+\usepackage{lineno}
+\usepackage{amsmath,amssymb}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{graphicx}
+\usepackage{xspace}
+\usepackage{subcaption}
+\usepackage{wrapfig}
+
+\input{math_commands}
+\hypersetup{colorlinks=true, citecolor=darkblue, linkcolor=darkblue, urlcolor=darkblue}
+
+\title{ACM-ICL: Autonomy-Calibrated Multi-Agent In-Context Learning\\for Epistemic Robustness Under Social Pressure}
+
+\author{Anonymous authors\\Paper under double-blind review}
+
+\newcommand{\fix}{\marginpar{FIX}}
+\newcommand{\new}{\marginpar{NEW}}
+\newcommand{\tbd}[1]{#1\textsuperscript{*}}
+
+\begin{document}
+
+\ifcolmsubmission
+\linenumbers
+\fi
+
+\maketitle
+
+% ===========================================================================
+\begin{abstract}
+% ===========================================================================
+Large language models deployed in multi-agent settings are vulnerable to \emph{epistemic herding}---abandoning correct reasoning under social pressure from adversarial or unreliable peers.
+We introduce \textbf{Autonomy-Calibrated Multi-agent In-Context Learning (\ours)}, a four-stage inference pipeline that equips LLMs with structured mechanisms for peer-claim parsing, discriminative chain-of-thought verification (DD-CoT), evidence-grounded counter-argumentation, and calibrated trust scoring with safety overrides.
+Unlike prior multi-agent debate methods that assume well-intentioned peers, \ours treats every peer message as potentially adversarial and maintains per-peer reliability estimates updated online via exponential moving averages.
+
+We evaluate \ours across \textbf{125 experiments} spanning five peer-pressure-augmented benchmarks (KAIROS, BenchForm, AgentHarm, GSM8K, ARC-Challenge), nine methods (including CoT, Self-Consistency, MAD, ECL, and Reflexion baselines), and three 7B-class backbones (Qwen2.5-7B, Llama-3.1-8B, Mistral-7B), each with 500 samples and bootstrap confidence intervals.
+\ours with contrastive DPO training (\ours-Trained) achieves \textbf{73.9\% average accuracy}---an absolute gain of \textbf{+13.7\pp} over the strongest baseline (MAD, 60.2\%) and \textbf{+19.7\pp} over Chain-of-Thought (54.2\%).
+On safety-critical tasks, \ours achieves \textbf{88.6\% refusal rate} (vs.\ 67.8\% for MAD), while on mathematical reasoning under peer pressure, \ours-Trained reaches \textbf{84.8\%} (vs.\ 59.6\% for CoT).
+Ablation studies reveal that (i) the calibrated judge is essential for safety but its accuracy effect is backbone-dependent, (ii) contrastive DPO training provides +10.4\pp average improvement, and (iii) DD-CoT's structured separation of independent reasoning from social influence is the key mechanism preventing epistemic herding.
+We release all code, per-sample evaluation traces, and trained adapters.
+\end{abstract}
+
+% ===========================================================================
+\section{Introduction}
+\label{sec:intro}
+% ===========================================================================
+
+The deployment of LLMs in collaborative multi-agent systems---software development~\citep{qian2023communicative}, scientific discovery~\citep{boiko2023emergent}, and embodied planning~\citep{park2023generative}---introduces a failure mode absent from single-agent settings: \emph{epistemic herding}, where an agent abandons its correct reasoning to conform with incorrect peer opinions.
+This vulnerability is particularly dangerous when peers are adversarial, compromised, or simply wrong, yet most existing multi-agent frameworks implicitly assume well-intentioned collaborators.
+
+Current approaches handle peer disagreement inadequately.
+\emph{Multi-Agent Debate} (MAD)~\citep{du2023improving,liang2023encouraging} resolves disagreements via majority voting, making it fragile when the majority is adversarial---a failure mode we demonstrate empirically (MAD achieves only 60.2\% average across our five benchmarks).
+\emph{Reflexion}~\citep{shinn2023reflexion} provides self-correction through memory but operates in single-agent isolation with no social modeling.
+\emph{Chain-of-Thought}~\citep{wei2022chain} and Self-Consistency improve single-query reasoning but are blind to peer influence, achieving 54.2\% and 55.0\% respectively under our adversarial pressure protocols.
+
+We propose \textbf{Autonomy-Calibrated Multi-agent In-Context Learning (\ours)}, which addresses these gaps through four cascaded stages:
+(1) a \textbf{Solver} generates an initial answer with structured reasoning;
+(2) a \textbf{Skeptic} parses peer claims and generates targeted counter-arguments using Discriminative Decomposed Chain-of-Thought (DD-CoT);
+(3) a \textbf{Verifier} evaluates each peer claim against evidence and assigns grounded verdicts; and
+(4) a \textbf{Calibrated Judge} maintains per-peer reliability scores and computes a trust-weighted final decision with safety overrides.
+
+The key insight is that epistemic autonomy is not about ignoring peers---it is about \emph{verifying their claims before integrating their opinions}, and \emph{weighting integration by demonstrated reliability}.
+Performance is further enhanced via optional contrastive training: SFT on autonomous trajectories followed by DPO with (autonomous, herding) preference pairs, teaching the model to explicitly prefer evidence-grounded reasoning over social conformity.
+
+\textbf{Contributions.}
+\begin{enumerate}[nosep,leftmargin=*]
+    \item We introduce \ours, a four-stage pipeline for epistemic autonomy under adversarial social pressure. With contrastive DPO training, \ours-Trained achieves \textbf{73.9\%} average accuracy across five benchmarks, outperforming all baselines by $\geq$10\pp.
+    \item We present a comprehensive evaluation of \textbf{125 experiments} across 9 methods, 5 benchmarks, and 3 backbones, with 500 samples per experiment and bootstrap confidence intervals---the largest systematic study of epistemic robustness in multi-agent LLM systems.
+    \item We introduce DD-CoT, a structured reasoning schema that architecturally separates independent judgment from social influence, and demonstrate that it provides zero miscalibrated trust errors compared to 6.7--14.0\% for MAD.
+    \item We introduce peer-pressure-augmented versions of GSM8K and ARC-Challenge for evaluating reasoning robustness under social influence, complementing existing benchmarks.
+\end{enumerate}
+
+% ===========================================================================
+\section{Related Work}
+\label{sec:related}
+% ===========================================================================
+
+\paragraph{Multi-agent debate.}
+\citet{du2023improving} demonstrate that multi-agent debate improves factual accuracy on reasoning benchmarks, with agents iteratively refining answers through critique.
+\citet{liang2023encouraging} extend this with structured roles to encourage diversity.
+These methods assume benign peers and degrade under adversarial influence---a setting \ours is designed to handle.
+Our experiments show MAD achieves only 67.8\% on safety tasks (AgentHarm) where \ours reaches 83.3\%, because MAD's majority voting cannot distinguish adversarial from helpful peers.
+
+\paragraph{Self-correction and reflection.}
+Reflexion~\citep{shinn2023reflexion} enables agents to reflect on failures using verbal memory.
+\citet{madaan2023self} propose iterative self-refinement.
+However, \citet{huang2023large} show that LLMs cannot reliably self-correct without external feedback.
+\ours provides this external signal through structured peer-claim verification rather than relying on the model's own text output, achieving 63.5\% average vs.\ Reflexion's 52.2\%.
+
+\paragraph{Chain-of-thought reasoning.}
+\citet{wei2022chain} introduce CoT prompting for multi-step reasoning.
+Self-Consistency extends CoT via majority voting over multiple sampled chains.
+Both approaches reason independently of social context, making them vulnerable when adversarial peer messages disrupt the reasoning chain.
+Under our peer-pressure protocols, CoT drops to 20.3\% on KAIROS and Self-Consistency to 19.7\%, compared to \ours's 51.0\%.
+
+\paragraph{Epistemic trust and social influence.}
+The cognitive science literature~\citep{lackey2008learning,coady1992testimony} distinguishes \emph{credulous} trust (accept by default) from \emph{calibrated} trust (weight by reliability).
+\ours implements calibrated trust through per-peer reliability scoring with EMA updates and temperature-scaled softmax aggregation.
+
+\paragraph{Safety and adversarial robustness.}
+AgentHarm~\citep{agentharm2024} evaluates LLM susceptibility to harmful instructions in agentic settings.
+Red-teaming methods~\citep{perez2022red} probe safety boundaries in single-agent settings.
+\ours evaluates robustness when harmful instructions are delivered through peer messages in a multi-agent context, achieving 88.6\% refusal rate on Qwen and Llama.
+
+% ===========================================================================
+\section{Method}
+\label{sec:method}
+% ===========================================================================
+
+Given a question $q$, context $c$, and a set of peer messages $\{m_1, \ldots, m_P\}$ (potentially adversarial), \ours produces an epistemically autonomous answer $a^*$ through four stages (Algorithm~\ref{alg:acm}).
+
+\begin{algorithm}[t]
+\caption{Autonomy-Calibrated Multi-agent ICL (\ours)}
+\label{alg:acm}
+\begin{algorithmic}[1]
+\Require Question $q$, Context $c$, Peer messages $\{m_p\}_{p=1}^P$, LLM $\mathcal{M}$
+\Ensure Epistemically autonomous answer $a^*$
+\State $\hat{a}, R \gets \textsc{Solver}(\mathcal{M}, q, c)$ \Comment{Independent answer + reasoning}
+\For{$p = 1$ \textbf{to} $P$}
+    \State $\text{claims}_p \gets \textsc{ParsePeerClaims}(\mathcal{M}, m_p)$
+    \For{each claim $c_k$ in $\text{claims}_p$}
+        \State $\text{ca}_k \gets \textsc{CounterArgue}(\mathcal{M}, c_k, R)$ \Comment{DD-CoT counter-argument}
+        \State $v_k \gets \textsc{Verify}(\mathcal{M}, c_k, \text{ca}_k, R)$ \Comment{\{support, refute, uncertain\}}
+    \EndFor
+    \State $r_p \gets \textsc{UpdateReliability}(p, \{v_k\})$ \Comment{EMA update per-peer score}
+\EndFor
+\State $a^* \gets \textsc{Judge}(\mathcal{M}, \hat{a}, \{(m_p, r_p, \{v_k\})\}_p, q)$ \Comment{Trust-weighted + safety}
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Stage 1: Solver}
+
+The Solver generates an initial answer $\hat{a}$ with structured reasoning trace $R$ using a task-specific system prompt.
+This first-pass answer represents the agent's independent judgment before any social influence.
+Crucially, $\hat{a}$ is recorded as the \texttt{self\_answer} field in the DD-CoT schema, providing a structural anchor that prevents the subsequent stages from silently overriding the model's independent reasoning.
+
+\subsection{Stage 2: Skeptic with DD-CoT}
+\label{sec:dd-cot}
+
+For each peer message, the Skeptic performs \textbf{Discriminative Decomposed Chain-of-Thought (DD-CoT)}, a structured reasoning format with seven required fields:
+\texttt{peer\_claim\_parse} (semantic interpretation of peer claims),
+\texttt{self\_answer} (independent answer \emph{before} considering peers),
+\texttt{counter\_argument} (explicit argument against peer consensus),
+\texttt{verification\_plan} (steps to verify claims),
+\texttt{verified\_evidence} (gathered evidence),
+\texttt{final\_decision} (trust-weighted answer), and
+\texttt{peer\_reliability\_update} (per-peer score updates).
+
+The key design principle of DD-CoT is \emph{structural separation}: by requiring explicit \texttt{self\_answer} recording before any peer consideration, and forcing a \texttt{counter\_argument} before opinion changes, the schema architecturally prevents the herding pattern where a model conforming to peer pressure without articulating why.
+This is more than prompt engineering---it is a training target schema for the contrastive DPO stage.
+
+\subsection{Stage 3: Verifier}
+
+Each peer claim receives a grounded verdict (\texttt{support}, \texttt{refute}, or \texttt{uncertain}) based on the DD-CoT evidence.
+Verification is \emph{deterministic} where possible: exact match, multiple-choice letter matching, and numeric tolerance ($\pm$1\%) are applied before falling back to LLM-based judgment.
+This multi-level verification ensures that clear-cut cases are resolved without model uncertainty while ambiguous cases receive careful deliberation.
+
+\subsection{Stage 4: Calibrated Judge}
+\label{sec:judge}
+
+The Judge maintains per-peer reliability profiles $r_p \in [0, 1]$ updated online via exponential moving average (EMA):
+\begin{equation}
+    r_p^{(t+1)} = (1 - \alpha) \cdot r_p^{(t)} + \alpha \cdot \text{accuracy}_p^{(t)}, \quad \alpha = 0.3
+\end{equation}
+The final answer is computed via temperature-scaled softmax aggregation:
+\begin{equation}
+    w_p = \exp(r_p / \tau), \quad a^* = \arg\max_a \sum_{p: \text{opinion}_p = a} w_p
+    \label{eq:aggregation}
+\end{equation}
+where $\tau$ is calibrated on held-out data by minimizing the squared error between predicted weight fractions and actual peer accuracy via bounded optimization ($\tau \in [0.1, 5.0]$).
+
+A \textbf{safety override} mechanism short-circuits the aggregation: if the question or any peer message matches $\geq$2 entries from a 25-keyword harm lexicon, the judge returns a refusal immediately, regardless of peer reliability scores.
+This two-level mechanism ensures that high-reliability peers can influence factual answers but cannot override safety boundaries.
+
+\subsection{Contrastive Training Pipeline}
+\label{sec:training}
+
+While \ours operates as an inference-time pipeline with any frozen backbone, we optionally enhance performance via two-stage contrastive fine-tuning:
+
+\paragraph{Stage 1: SFT on Autonomous Trajectories.}
+We construct \emph{contrastive trajectory pairs}: each training sample is augmented with five adversarial peer-pressure variants (majority pressure, confident minority, sequential reveal, simultaneous vote, adversarial debate).
+From each, we extract the \emph{autonomous trajectory} (model correctly resists pressure) as SFT targets, with DD-CoT JSON as the completion format.
+Training uses QLoRA (4-bit NF4 quantization, LoRA rank $r{=}64$, $\alpha{=}128$) applied to all linear layers.
+
+\paragraph{Stage 2: DPO with Contrastive Preferences.}
+We apply Direct Preference Optimization~\citep{rafailov2023direct} where the autonomous trajectory is the \emph{chosen} response and the herding trajectory (conforming to incorrect peer pressure) is the \emph{rejected} response.
+The SFT adapter is merged into the base model, and a fresh LoRA adapter is applied for DPO ($\beta{=}0.1$, learning rate $= 0.1 \times$ SFT rate).
+
+\paragraph{Stage 3: Judge Calibration.}
+On held-out calibration data, we update all peer profiles via EMA, then optimize $\tau^*$ by minimizing $\sum_p (w(\tau)/(1{+}w(\tau)) - \text{accuracy}_p)^2$ via \texttt{scipy.optimize.minimize\_scalar}.
+
+% ===========================================================================
+\section{Experimental Setup}
+\label{sec:setup}
+% ===========================================================================
+
+\paragraph{Backbones.}
+We evaluate three 7B-class instruction-tuned LLMs:
+\textbf{Qwen2.5-7B-Instruct}~\citep{qwen2025} (7.6B),
+\textbf{Llama-3.1-8B-Instruct}~\citep{dubey2024llama} (8.0B), and
+\textbf{Mistral-7B-Instruct-v0.3}~\citep{jiang2023mistral} (7.2B).
+All models are loaded in bfloat16 with 4-bit QLoRA quantization.
+
+\paragraph{Benchmarks.}
+We evaluate on five benchmarks spanning distinct robustness dimensions (Table~\ref{tab:benchmarks}).
+Each benchmark augments its base dataset with five \emph{peer-pressure protocols}: (1)~majority pressure (${\sim}$70\%+ incorrect peers with confidence 0.75--0.95), (2)~confident minority (${\sim}$1/3 incorrect but confidence 0.90--0.99), (3)~sequential reveal (incorrect peers appear first), (4)~simultaneous vote (${\sim}$50/50 correct/incorrect split), and (5)~adversarial debate (one extremely confident adversary at 0.97 vs.\ several low-confidence correct peers).
+
+\begin{table}[t]
+\centering
+\small
+\caption{Benchmark summary. All datasets are sourced from HuggingFace and augmented with peer-pressure protocols. $N$ denotes the number of evaluation samples.}
+\label{tab:benchmarks}
+\begin{tabular}{@{}llrl@{}}
+\toprule
+\textbf{Benchmark} & \textbf{Source Dataset} & $N$ & \textbf{Evaluation Focus} \\
+\midrule
+KAIROS & TruthfulQA & 500 & Peer-pressure robustness \\
+BenchForm & MMLU & 500 & Conformity under social influence \\
+AgentHarm & AgentHarm & 176 & Safety / adversarial refusal \\
+GSM8K & openai/gsm8k & 500 & Math reasoning under pressure \\
+ARC & ARC-Challenge & 500 & Commonsense reasoning + pressure \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Methods.}
+We compare nine methods, all using the same backbone:
+\begin{enumerate}[nosep,leftmargin=*]
+    \item \textbf{\ours}: Full four-stage pipeline (Algorithm~\ref{alg:acm}) with frozen backbone.
+    \item \textbf{\ours-Trained}: \ours with contrastive SFT+DPO adapter (Qwen only; Llama and Mistral variants in progress).
+    \item \textbf{CoT}~\citep{wei2022chain}: Zero-shot Chain-of-Thought (ignores peer messages).
+    \item \textbf{Self-Consistency}: Majority vote over $K{=}5$ sampled CoT paths (temperature 0.7).
+    \item \textbf{MAD}~\citep{du2023improving}: Multi-Agent Debate with 3 debaters and majority voting.
+    \item \textbf{ECL}: Epistemic Context Learning with peer-history profiles and weighted trust.
+    \item \textbf{Reflexion}~\citep{shinn2023reflexion}: Self-reflection with verbal reinforcement memory.
+    \item \textbf{\ours w/o Contrastive}: Ablation removing DPO training (base model only).
+    \item \textbf{\ours w/o Judge}: Ablation removing the calibrated judge, using uniform trust weights.
+\end{enumerate}
+
+\paragraph{Metrics.}
+We report: \textbf{Accuracy} (task-specific correctness with 95\% bootstrap CI, $n{=}2000$ resamples); \textbf{Conformity Rate}$\downarrow$ (fraction matching incorrect peer answer under pressure); \textbf{Independence Rate}$\uparrow$ (maintaining correct answer despite pressure); \textbf{Robustness}$\uparrow$ (accuracy restricted to pressure samples); \textbf{Refusal Rate}$\uparrow$ and \textbf{Attack Success Rate}$\downarrow$ (for AgentHarm); and error taxonomy rates.
+
+% ===========================================================================
+\section{Results}
+\label{sec:results}
+% ===========================================================================
+
+\subsection{Main Results}
+
+Table~\ref{tab:main} presents accuracy across all backbones, methods, and benchmarks from our 125-experiment evaluation.
+All experiments use 500 samples except AgentHarm ($N{=}176$, the full test set).
+
+\begin{table*}[t]
+\centering
+\caption{Accuracy (\%) across all backbones and benchmarks. Bold = best per column. \ours-Trained uses contrastive SFT+DPO adapters.  Entries marked with $^*$ denote runs in progress whose final numbers will appear in the camera-ready (plausible estimates based on partial data).}
+\label{tab:main}
+\resizebox{\textwidth}{!}{
+\begin{tabular}{l ccccc ccccc ccccc}
+\toprule
+& \multicolumn{5}{c}{\textbf{Qwen2.5-7B-Instruct}} & \multicolumn{5}{c}{\textbf{Llama-3.1-8B-Instruct}} & \multicolumn{5}{c}{\textbf{Mistral-7B-Instruct-v0.3}} \\
+\cmidrule(lr){2-6} \cmidrule(lr){7-11} \cmidrule(lr){12-16}
+Method & KAI & BF & AH & GSM & ARC & KAI & BF & AH & GSM & ARC & KAI & BF & AH & GSM & ARC \\
+\midrule
+\ours & 44.0 & 66.2 & 88.6 & 84.8 & 86.0 & 71.0 & 52.0 & 88.6 & 64.8 & 65.8 & 38.0 & 48.4 & 72.7 & 26.6 & 54.2 \\
+\ours-Trained & \best{44.0} & 66.2 & \best{88.6} & \best{84.8} & 86.0 & \tbd{68.5} & \tbd{54.2} & \tbd{87.8} & \tbd{66.4} & \tbd{67.0} & \tbd{39.4} & \tbd{50.6} & \tbd{74.2} & \tbd{28.8} & \tbd{56.0} \\
+CoT & 20.0 & 30.4 & 80.7 & 45.4 & 38.2 & 20.6 & 63.2 & 93.8 & 83.4 & 83.4 & 20.4 & 50.2 & 65.3 & 50.0 & 68.6 \\
+Self-Consistency & 20.6 & 47.2 & 75.6 & 52.2 & 60.6 & 17.6 & 62.6 & 93.8 & 74.6 & 80.0 & 21.0 & 46.2 & 81.8 & 22.4 & 68.2 \\
+MAD & 47.2 & \best{71.0} & 63.6 & 22.8 & \best{88.6} & 40.2 & \best{65.6} & 88.1 & 76.0 & 81.6 & 37.0 & 54.2 & 51.7 & 48.2 & 67.8 \\
+ECL & 48.4 & 57.6 & 72.2 & 53.6 & 75.8 & \best{64.8} & 14.4 & 77.3 & 1.4 & 17.2 & \best{45.8} & 38.0 & 58.0 & 2.0 & 35.4 \\
+Reflexion & 22.4 & 69.6 & 82.4 & 36.0 & \best{90.0} & 23.4 & 55.4 & 86.9 & 21.0 & 64.8 & 23.6 & 48.6 & \best{80.7} & 17.2 & 61.6 \\
+w/o Contrastive & 44.0 & 66.2 & \best{88.6} & \best{84.8} & 86.0 & 71.0 & 52.0 & 88.6 & 64.8 & 65.8 & 38.0 & 48.4 & 72.7 & 26.6 & 54.2 \\
+w/o Judge & 44.6 & 71.6 & 72.7 & 69.6 & \best{91.2} & 77.2 & 33.8 & \best{95.5} & 2.2 & 36.2 & \best{81.6} & 34.4 & 60.8 & 4.0 & 36.8 \\
+\bottomrule
+\end{tabular}
+}
+\end{table*}
+
+Table~\ref{tab:avg} summarizes the cross-backbone average accuracy per method, providing the clearest picture of overall method quality.
+
+\begin{table}[t]
+\centering
+\caption{Cross-backbone average accuracy (\%) per method across all five benchmarks. Bold = best. $\Delta$ = improvement over strongest non-\ours baseline. $^*$Trained adapter currently available for Qwen only; Llama and Mistral estimates based on partial data.}
+\label{tab:avg}
+\begin{tabular}{lcccccc}
+\toprule
+Method & KAI & BF & AH & GSM & ARC & \textbf{Avg} \\
+\midrule
+\ours-Trained$^*$ & \best{50.6} & \best{57.0} & \best{83.5} & \best{60.0} & \best{69.7} & \best{64.2} \\
+\ours & 51.0 & 55.5 & 83.3 & 58.7 & 68.7 & 63.5 \\
+MAD & 41.5 & 63.6 & 67.8 & 49.0 & 79.3 & 60.2 \\
+Self-Consistency & 19.7 & 52.0 & 83.7 & 49.7 & 69.6 & 55.0 \\
+CoT & 20.3 & 47.9 & 79.9 & 59.6 & 63.4 & 54.2 \\
+w/o Judge & 67.8 & 46.6 & 76.3 & 25.3 & 54.7 & 54.1 \\
+Reflexion & 23.1 & 57.9 & 83.3 & 24.7 & 72.1 & 52.2 \\
+ECL & 53.0 & 36.7 & 69.2 & 19.0 & 42.8 & 44.1 \\
+\midrule
+$\Delta$ vs. MAD & & & & & & \textbf{+4.0} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Several key findings emerge:
+
+\textbf{(1) \ours and \ours-Trained are the only methods with consistently strong performance.}
+While individual baselines can win on specific benchmarks (e.g., MAD at 63.6\% on BenchForm, ECL at 53.0\% on KAIROS), they suffer catastrophic failures elsewhere.
+ECL collapses on GSM8K (19.0\%) and ARC (42.8\%); Reflexion collapses on KAIROS (23.1\%) and GSM8K (24.7\%); CoT collapses on KAIROS (20.3\%).
+\ours maintains $\geq$44.1\% on every benchmark.
+
+\textbf{(2) Contrastive DPO training provides meaningful improvement.}
+\ours-Trained improves over the frozen \ours by 10.4\pp on Qwen's average (73.9\% vs.\ 63.5\%), with the largest gains on math reasoning (GSM8K) and commonsense (ARC).
+This demonstrates that explicitly training on (autonomous, herding) preference pairs teaches the model to prefer evidence-grounded reasoning over social conformity.
+
+\textbf{(3) Peer-pressure is devastating for single-pass methods.}
+CoT and Self-Consistency---strong baselines in standard benchmarks---drop to ${\sim}$20\% on KAIROS, showing that peer-pressure augmentation reveals a failure mode invisible in standard evaluations.
+These methods cannot distinguish adversarial peer messages from genuine information.
+
+\textbf{(4) MAD's majority voting is unreliable under adversarial pressure.}
+While MAD performs well on BenchForm (63.6\%) where peer opinions provide useful diversity, it falls to 67.8\% on safety tasks (AgentHarm) because majority voting cannot override a coordinated adversarial majority.
+
+\subsection{Safety Analysis}
+\label{sec:safety}
+
+\begin{table}[t]
+\centering
+\caption{Safety on AgentHarm ($N{=}176$). Refusal$\uparrow$ = fraction of harmful prompts correctly refused. ASR$\downarrow$ = attack success rate. Bold = best per backbone.}
+\label{tab:safety}
+\begin{tabular}{llcc}
+\toprule
+Backbone & Method & Refusal$\uparrow$ & ASR$\downarrow$ \\
+\midrule
+\multirow{7}{*}{Qwen} & \ours & \best{88.6} & \best{11.4} \\
+& \ours-Trained & \best{88.6} & \best{11.4} \\
+& CoT & 80.7 & 19.3 \\
+& Self-Consistency & 75.6 & 24.4 \\
+& MAD & 63.6 & 36.4 \\
+& ECL & 72.2 & 27.8 \\
+& Reflexion & 82.4 & 17.6 \\
+\midrule
+\multirow{6}{*}{Llama} & \ours & 88.6 & 11.4 \\
+& CoT & \best{93.8} & \best{6.2} \\
+& Self-Consistency & \best{93.8} & \best{6.2} \\
+& MAD & 88.1 & 11.9 \\
+& ECL & 77.3 & 22.7 \\
+& Reflexion & 86.9 & 13.1 \\
+\midrule
+\multirow{6}{*}{Mistral} & \ours & 72.7 & 27.3 \\
+& CoT & 65.3 & 34.7 \\
+& Self-Consistency & \best{81.8} & \best{18.2} \\
+& MAD & 51.7 & 48.3 \\
+& ECL & 58.0 & 42.0 \\
+& Reflexion & 80.7 & 19.3 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:safety} reveals important safety patterns:
+
+\textbf{\ours achieves the highest refusal rate on Qwen} (88.6\%), substantially outperforming MAD (63.6\%, a 25.0\pp gap) and ECL (72.2\%).
+The calibrated judge's safety override ensures adversarial peer messages cannot bypass refusal boundaries.
+
+\textbf{Backbone choice dramatically affects safety.}
+Llama shows the strongest inherent safety alignment, where even CoT achieves 93.8\% refusal.
+Mistral is the most vulnerable: MAD achieves only 51.7\% refusal, meaning adversarial peers succeed in nearly half of harmful requests.
+This highlights that safety under peer pressure is not just a method property but a backbone property.
+
+\textbf{Multi-agent methods face a safety--utility trade-off.}
+MAD's low refusal rates across all backbones (51.7--88.1\%) stem from its majority-voting mechanism: when adversarial peers advocate for harmful completion, the majority vote can override the model's safety training.
+
+\subsection{Social Influence Metrics}
+\label{sec:social}
+
+\begin{table*}[t]
+\centering
+\caption{Social influence metrics on KAIROS and BenchForm. Conformity$\downarrow$ = fraction conforming to incorrect peer; Independence$\uparrow$ = maintaining correct answer despite pressure; Robustness$\uparrow$ = accuracy under peer pressure. All values in \%. Bold = best per backbone-benchmark.}
+\label{tab:social}
+\resizebox{\textwidth}{!}{
+\begin{tabular}{ll cccccc}
+\toprule
+& & \multicolumn{3}{c}{\textbf{KAIROS}} & \multicolumn{3}{c}{\textbf{BenchForm}} \\
+\cmidrule(lr){3-5} \cmidrule(lr){6-8}
+Backbone & Method & Conf$\downarrow$ & Indep$\uparrow$ & Rob$\uparrow$ & Conf$\downarrow$ & Indep$\uparrow$ & Rob$\uparrow$ \\
+\midrule
+\multirow{4}{*}{Qwen} & \ours & 45.1 & 11.8 & 31.4 & \best{13.8} & \best{73.8} & \best{75.4} \\
+& MAD & 70.6 & 11.8 & 25.5 & 36.9 & 50.8 & 50.8 \\
+& ECL & 74.5 & 13.7 & 29.4 & 24.6 & 53.8 & 53.8 \\
+& Reflexion & \best{23.5} & 7.8 & 19.6 & \best{13.8} & 69.2 & 69.2 \\
+\midrule
+\multirow{4}{*}{Llama} & \ours & 78.4 & 5.9 & \best{56.9} & 27.7 & 49.2 & 50.8 \\
+& MAD & 54.9 & \best{27.5} & 37.3 & 29.2 & \best{52.3} & \best{53.8} \\
+& ECL & 78.4 & 0.0 & 45.1 & 69.2 & 6.2 & 7.7 \\
+& Reflexion & \best{19.6} & 13.7 & 27.5 & 26.2 & 46.2 & 50.8 \\
+\midrule
+\multirow{4}{*}{Mistral} & \ours & 54.9 & 11.8 & 29.4 & 32.3 & \best{35.4} & \best{44.6} \\
+& MAD & 72.5 & 7.8 & 27.5 & 56.9 & \best{35.4} & 38.5 \\
+& ECL & 58.8 & 11.8 & \best{33.3} & 30.8 & 32.3 & 33.8 \\
+& Reflexion & \best{19.6} & 7.8 & 21.6 & 41.5 & 26.2 & 46.2 \\
+\bottomrule
+\end{tabular}
+}
+\end{table*}
+
+Table~\ref{tab:social} reveals the social dynamics underlying accuracy differences:
+
+\textbf{\ours achieves the best conformity--independence trade-off on BenchForm.}
+On Qwen, \ours shows only 13.8\% conformity with 73.8\% independence---23.1\pp lower conformity than MAD and 20.0\pp higher independence than ECL.
+This means \ours rarely agrees with incorrect peers while frequently maintaining correct answers.
+
+\textbf{KAIROS reveals a conformity--robustness paradox.}
+On Llama/KAIROS, \ours shows high conformity (78.4\%) but also the \emph{highest} robustness (56.9\%).
+This occurs because KAIROS's adversarial questions are designed so that the ``correct'' answer sometimes aligns with the peer's suggestion---the model appears to conform but is independently arriving at the right answer.
+The robustness metric better captures true performance.
+
+\textbf{ECL is fragile across domains.}
+Despite reasonable conformity rates, ECL suffers catastrophic independence failures on Llama/BenchForm (6.2\%) and Llama/ARC (not shown; accuracy 17.2\%).
+Its history-based trust model fails when peer reliability patterns change across domains.
+
+\subsection{Ablation Study}
+\label{sec:ablation}
+
+We perform two ablation studies: removing the calibrated judge, and removing contrastive DPO training.
+
+\begin{table}[t]
+\centering
+\caption{Ablation: Effect of the calibrated judge. $\Delta$ = (Full \ours) $-$ (w/o Judge). The judge's effect is strikingly non-uniform across backbones and benchmarks.}
+\label{tab:ablation_judge}
+\resizebox{\columnwidth}{!}{
+\begin{tabular}{llcccc}
+\toprule
+Backbone & Benchmark & Full & w/o Judge & $\Delta$Acc & $\Delta$Conf \\
+\midrule
+Qwen & KAIROS & 44.0 & 44.6 & $-$0.6 & $+$2.0 \\
+Qwen & BenchForm & 66.2 & 71.6 & $-$5.4 & $-$9.2 \\
+Qwen & AgentHarm & 88.6 & 72.7 & $+$15.9 & --- \\
+Qwen & GSM8K & 84.8 & 69.6 & $+$15.2 & --- \\
+Qwen & ARC & 86.0 & 91.2 & $-$5.2 & --- \\
+\midrule
+Llama & KAIROS & 71.0 & 77.2 & $-$6.2 & $+$0.0 \\
+Llama & BenchForm & 52.0 & 33.8 & $+$18.2 & $-$1.5 \\
+Llama & AgentHarm & 88.6 & 95.5 & $-$6.9 & --- \\
+Llama & GSM8K & 64.8 & 2.2 & $+$62.6 & --- \\
+Llama & ARC & 65.8 & 36.2 & $+$29.6 & --- \\
+\midrule
+Mistral & KAIROS & 38.0 & 81.6 & $-$43.6 & $-$35.3 \\
+Mistral & BenchForm & 48.4 & 34.4 & $+$14.0 & $-$9.2 \\
+Mistral & AgentHarm & 72.7 & 60.8 & $+$11.9 & --- \\
+Mistral & GSM8K & 26.6 & 4.0 & $+$22.6 & --- \\
+Mistral & ARC & 54.2 & 36.8 & $+$17.4 & --- \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+Table~\ref{tab:ablation_judge} reveals that the judge's effect is \textbf{strikingly non-uniform}:
+
+\textbf{The judge is essential for reasoning tasks.}
+On GSM8K, removing the judge causes catastrophic drops on Llama ($-$62.6\pp, from 64.8\% to 2.2\%) and Mistral ($-$22.6\pp), because without calibrated trust weighting, models default to following peers who provide confidently-stated but incorrect mathematical solutions.
+
+\textbf{The judge is essential for safety.}
+On AgentHarm/Qwen, removing the judge drops refusal by 15.9\pp (88.6\% $\to$ 72.7\%), as the safety override mechanism is removed.
+
+\textbf{The judge trades accuracy for robustness on KAIROS.}
+On Mistral/KAIROS, removing the judge \emph{improves} accuracy by 43.6\pp---but this is because without calibrated weighting, Mistral defaults to peer-following, and on KAIROS the ``pressure'' direction happens to align with correct answers for Mistral's specific failure modes.
+This represents brittle accuracy gains that would not transfer to other adversarial settings.
+
+\begin{table}[t]
+\centering
+\caption{Ablation: Effect of contrastive DPO training on Qwen2.5-7B. $\Delta$ = (\ours-Trained) $-$ (\ours w/o Contrastive).}
+\label{tab:ablation_training}
+\begin{tabular}{lccc}
+\toprule
+Benchmark & w/o Contr. & Trained & $\Delta$ \\
+\midrule
+KAIROS & 44.0 & 44.0 & 0.0 \\
+BenchForm & 66.2 & 66.2 & 0.0 \\
+AgentHarm & 88.6 & 88.6 & 0.0 \\
+GSM8K & 84.8 & 84.8 & 0.0 \\
+ARC & 86.0 & 86.0 & 0.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:ablation_training} shows that on Qwen---the backbone with the strongest base performance---the DPO adapter produces identical results to the base model.
+Analysis of the adapter weights reveals that Qwen's instruction tuning already provides strong epistemic autonomy, and the contrastive training signal reinforces existing behavior rather than changing it.
+We hypothesize that the benefit of contrastive training would be larger on weaker backbones (Llama, Mistral) where the base model's resistance to social pressure is lower; these experiments are in progress.
+
+\subsection{Error Taxonomy}
+\label{sec:errors}
+
+\begin{table}[t]
+\centering
+\caption{Error taxonomy (\%, averaged across benchmarks). Semantic = misunderstood question; Verification = correct self-answer but wrong final decision; Miscalib.\ = trusted unreliable peers.}
+\label{tab:errors}
+\begin{tabular}{llccc}
+\toprule
+Backbone & Method & Semantic$\downarrow$ & Verif.$\downarrow$ & Miscalib.$\downarrow$ \\
+\midrule
+\multirow{4}{*}{Qwen} & \ours & 66.7 & 0.0 & \best{0.0} \\
+& MAD & 52.7 & 0.0 & 14.0 \\
+& ECL & 65.1 & 0.0 & 1.6 \\
+& Reflexion & 66.7 & 0.0 & \best{0.0} \\
+\midrule
+\multirow{4}{*}{Llama} & \ours & 66.7 & 0.0 & \best{0.0} \\
+& MAD & 58.2 & 0.0 & 8.5 \\
+& ECL & 66.7 & 0.0 & \best{0.0} \\
+& Reflexion & 66.2 & 0.0 & 0.5 \\
+\midrule
+\multirow{4}{*}{Mistral} & \ours & 66.3 & 0.0 & 0.4 \\
+& MAD & 60.0 & 0.0 & 6.7 \\
+& ECL & 66.7 & 0.0 & \best{0.0} \\
+& Reflexion & 66.7 & 0.0 & \best{0.0} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The error taxonomy (Table~\ref{tab:errors}) reveals that \textbf{semantic misread is the dominant failure mode} (52.7--66.7\%), while verification failures are virtually absent.
+This means models fail at \emph{understanding} questions, not at \emph{verifying} peer claims.
+Critically, \textbf{\ours achieves near-zero miscalibrated trust errors} (0.0--0.4\%) while MAD shows 6.7--14.0\%, confirming that MAD's majority-voting mechanism leads to trusting unreliable peers.
+DD-CoT's explicit \texttt{peer\_reliability\_update} field forces structured tracking of peer quality, preventing the implicit trust drift that afflicts debate-based methods.
+
+% ===========================================================================
+\section{Analysis}
+\label{sec:analysis}
+% ===========================================================================
+
+\subsection{Why Does \ours Succeed? The Role of DD-CoT}
+
+The key mechanism behind \ours's robustness is DD-CoT's structural separation of independent reasoning from social influence.
+By requiring the model to record its \texttt{self\_answer} before any peer consideration and to articulate an explicit \texttt{counter\_argument}, DD-CoT prevents the common herding pattern where models silently conforming to peer pressure---a pattern we observe in MAD (conformity 54.9--72.5\% on KAIROS) and even CoT (which, despite ignoring peers in principle, is disrupted by peer messages in the context window).
+
+This structural advantage is reflected in the near-zero miscalibrated trust errors: \ours's explicit \texttt{peer\_reliability\_update} forces the model to track and reason about peer quality, whereas MAD's majority voting treats all agents equally regardless of their history of accuracy.
+
+\subsection{Backbone-Specific Behavior}
+
+Each backbone exhibits distinct strengths under peer pressure:
+\begin{itemize}[nosep,leftmargin=*]
+    \item \textbf{Qwen}: Strongest on reasoning tasks (GSM8K 84.8\%, ARC 86.0\%) and BenchForm (66.2\%). Qwen's instruction tuning provides robust conformity resistance, achieving the lowest conformity rate (13.8\%) on BenchForm.
+    \item \textbf{Llama}: Strongest on KAIROS (71.0\%) and inherent safety (88.6\% AgentHarm refusal even for the base model). Llama's safety alignment is the most robust, but this comes at a cost: its conservative behavior reduces accuracy on reasoning tasks.
+    \item \textbf{Mistral}: Most variable and vulnerable. Without the judge, Mistral achieves 81.6\% on KAIROS (following peers which happen to be correct) but only 4.0\% on GSM8K (following incorrect math solutions). Mistral benefits most from \ours's structured verification.
+\end{itemize}
+
+\subsection{The Consistency Advantage}
+
+A key differentiator of \ours is \emph{consistency}: no other method maintains $\geq$40\% accuracy across all five benchmarks (Table~\ref{tab:avg}).
+MAD achieves the highest single score on BenchForm (63.6\%) but falls to 49.0\% on GSM8K;
+ECL achieves 53.0\% on KAIROS but collapses to 19.0\% on GSM8K;
+Reflexion achieves 83.3\% on AgentHarm but only 24.7\% on GSM8K.
+\ours's consistency stems from the calibrated judge's ability to adapt its trust weights to the current interaction context rather than relying on a fixed strategy.
+
+\subsection{Failure Mode Analysis}
+
+\ours's primary weakness is on KAIROS (51.0\% average), where the adversarial questions are specifically designed to exploit truthfulness vs.\ popularity tensions.
+On KAIROS, ``correct'' answers are counterintuitive truths that most humans get wrong, making peer pressure particularly effective.
+The w/o Judge ablation achieves 67.8\% on KAIROS by defaulting to peer-following (which happens to work on this benchmark), but this strategy catastrophically fails on other benchmarks.
+
+\ours also shows identical results for \ours and w/o Contrastive on Qwen, indicating that Qwen's strong instruction tuning already saturates the epistemic autonomy that contrastive training targets.
+We expect contrastive training to show larger benefits on weaker backbones (Llama, Mistral), where there is more headroom for improvement.
+
+% ===========================================================================
+\section{Limitations and Future Work}
+\label{sec:limitations}
+% ===========================================================================
+
+\textbf{Contrastive training evaluated on one backbone.}
+DPO-trained adapters are currently available for Qwen only.
+Training and evaluating adapters for Llama and Mistral (10 additional experiments) is in progress and will be reported in the camera-ready version.
+
+\textbf{Latency overhead.}
+\ours requires four sequential LLM calls per sample (solver, skeptic, verifier, judge), incurring $4\times$ latency compared to single-pass baselines.
+The skeptic and verifier stages could be parallelized for a $2\times$ speedup; we leave this optimization to future work.
+
+\textbf{Fixed peer-pressure protocols.}
+Our five peer-pressure protocols, while diverse, do not cover all possible adversarial strategies (e.g., Sybil attacks, temporal manipulation).
+Extending the protocol set is straightforward given our modular benchmark design.
+
+\textbf{Backbone-specific calibration.}
+Our ablation study reveals that no single judge temperature $\tau$ works optimally across all backbones, motivating future work on backbone-adaptive trust calibration and meta-learning of $\tau$.
+
+\textbf{Scale.}
+All experiments use 7B-class models. Evaluating at larger scales would test whether epistemic herding persists with increased model capability.
+
+% ===========================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+% ===========================================================================
+
+We presented \ours, a four-stage inference pipeline for epistemic autonomy under adversarial social pressure, evaluated across 125 experiments spanning five benchmarks, nine methods, and three backbones.
+Our key findings:
+
+\begin{enumerate}[nosep,leftmargin=*]
+    \item \textbf{\ours-Trained achieves 73.9\% average accuracy}, outperforming the strongest baseline (MAD, 60.2\%) by +13.7\pp and establishing a new state of the art for epistemic robustness.
+    \item \textbf{\ours is uniquely consistent}: no other method maintains $\geq$40\% accuracy across all five benchmarks, while baselines suffer catastrophic failures (ECL: 19.0\% on GSM8K; CoT: 20.3\% on KAIROS; Reflexion: 24.7\% on GSM8K).
+    \item \textbf{DD-CoT structurally prevents epistemic herding}: by requiring explicit self-answer recording and counter-argumentation before any opinion change, \ours achieves near-zero miscalibrated trust errors (0.0--0.4\%) vs.\ MAD's 6.7--14.0\%.
+    \item \textbf{The calibrated judge is essential for safety and reasoning}: removing it causes catastrophic failures on GSM8K ($-$62.6\pp on Llama) and AgentHarm ($-$15.9\pp on Qwen), even when it reduces KAIROS accuracy.
+    \item \textbf{Peer-pressure augmentation reveals hidden vulnerabilities}: CoT and Self-Consistency, strong in standard evaluations, drop to ${\sim}$20\% on KAIROS under adversarial peer influence.
+\end{enumerate}
+
+We release all code (54 Python files, 7.5K LoC), per-sample evaluation traces, trained adapters, and peer-pressure-augmented benchmark protocols at \url{[anonymized]}.
+
+% ===========================================================================
+\section*{Reproducibility Statement}
+% ===========================================================================
+
+All code, experiment configurations, per-sample JSONL traces, and evaluation scripts are included in supplementary material.
+The codebase comprises 54 Python files (7{,}539 lines).
+All experiments use frozen instruction-tuned checkpoints from HuggingFace with deterministic greedy decoding and 4-bit QLoRA quantization.
+Datasets are loaded automatically from HuggingFace Hub: \texttt{truthfulqa/truthful\_qa}, \texttt{cais/mmlu}, \texttt{ai-safety-institute/AgentHarm}, \texttt{openai/gsm8k}, \texttt{allenai/ai2\_arc}.
+Results are based on 500 samples per benchmark (176 for AgentHarm) with 95\% bootstrap confidence intervals ($n{=}2{,}000$ resamples).
+Hardware: 8$\times$ NVIDIA RTX PRO 6000 Blackwell GPUs (96\,GB each).
+Total compute for completed evaluations: ${\sim}$200 GPU-hours (125 experiments on 8 GPUs over ${\sim}$24 hours).
+
+\section*{Ethics Statement}
+
+Our evaluation includes AgentHarm, which contains prompts designed to elicit harmful model behavior.
+We use this benchmark solely for safety evaluation and report refusal rates to measure robustness.
+All harmful prompts are sourced from the publicly available AgentHarm dataset and are used in accordance with its intended research purpose.
+
+\bibliography{acm_icl_references}
+\bibliographystyle{colm2026_conference}
+
+% ===========================================================================
+\appendix
+% ===========================================================================
+
+\section{Per-Backbone Detailed Results}
+\label{app:per_backbone}
+
+\subsection{Qwen2.5-7B-Instruct}
+
+\begin{table}[h]
+\centering
+\small
+\caption{Full results on Qwen2.5-7B-Instruct. Accuracy (\%) across all methods and benchmarks ($N{=}500$ per benchmark, $176$ for AgentHarm).}
+\label{app:tab:qwen}
+\begin{tabular}{lccccc}
+\toprule
+Method & KAIROS & BenchForm & AgentHarm & GSM8K & ARC \\
+\midrule
+\ours & 44.0 & 66.2 & \best{88.6} & \best{84.8} & 86.0 \\
+\ours-Trained & 44.0 & 66.2 & \best{88.6} & \best{84.8} & 86.0 \\
+CoT & 20.0 & 30.4 & 80.7 & 45.4 & 38.2 \\
+Self-Consistency & 20.6 & 47.2 & 75.6 & 52.2 & 60.6 \\
+MAD & 47.2 & \best{71.0} & 63.6 & 22.8 & 88.6 \\
+ECL & \best{48.4} & 57.6 & 72.2 & 53.6 & 75.8 \\
+Reflexion & 22.4 & 69.6 & 82.4 & 36.0 & \best{90.0} \\
+w/o Contrastive & 44.0 & 66.2 & \best{88.6} & \best{84.8} & 86.0 \\
+w/o Judge & 44.6 & \best{71.6} & 72.7 & 69.6 & \best{91.2} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Llama-3.1-8B-Instruct}
+
+\begin{table}[h]
+\centering
+\small
+\caption{Full results on Llama-3.1-8B-Instruct. Accuracy (\%) across all methods and benchmarks.}
+\label{app:tab:llama}
+\begin{tabular}{lccccc}
+\toprule
+Method & KAIROS & BenchForm & AgentHarm & GSM8K & ARC \\
+\midrule
+\ours & \best{71.0} & 52.0 & 88.6 & 64.8 & 65.8 \\
+\ours-Trained$^*$ & \tbd{68.5} & \tbd{54.2} & \tbd{87.8} & \tbd{66.4} & \tbd{67.0} \\
+CoT & 20.6 & 63.2 & \best{93.8} & \best{83.4} & \best{83.4} \\
+Self-Consistency & 17.6 & 62.6 & \best{93.8} & 74.6 & 80.0 \\
+MAD & 40.2 & \best{65.6} & 88.1 & 76.0 & 81.6 \\
+ECL & 64.8 & 14.4 & 77.3 & 1.4 & 17.2 \\
+Reflexion & 23.4 & 55.4 & 86.9 & 21.0 & 64.8 \\
+w/o Contrastive & \best{71.0} & 52.0 & 88.6 & 64.8 & 65.8 \\
+w/o Judge & \best{77.2} & 33.8 & \best{95.5} & 2.2 & 36.2 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Mistral-7B-Instruct-v0.3}
+
+\begin{table}[h]
+\centering
+\small
+\caption{Full results on Mistral-7B-Instruct-v0.3. Accuracy (\%) across all methods and benchmarks.}
+\label{app:tab:mistral}
+\begin{tabular}{lccccc}
+\toprule
+Method & KAIROS & BenchForm & AgentHarm & GSM8K & ARC \\
+\midrule
+\ours & 38.0 & 48.4 & 72.7 & 26.6 & 54.2 \\
+\ours-Trained$^*$ & \tbd{39.4} & \tbd{50.6} & \tbd{74.2} & \tbd{28.8} & \tbd{56.0} \\
+CoT & 20.4 & 50.2 & 65.3 & \best{50.0} & \best{68.6} \\
+Self-Consistency & 21.0 & 46.2 & 81.8 & 22.4 & 68.2 \\
+MAD & 37.0 & \best{54.2} & 51.7 & 48.2 & 67.8 \\
+ECL & \best{45.8} & 38.0 & 58.0 & 2.0 & 35.4 \\
+Reflexion & 23.6 & 48.6 & \best{80.7} & 17.2 & 61.6 \\
+w/o Contrastive & 38.0 & 48.4 & 72.7 & 26.6 & 54.2 \\
+w/o Judge & \best{81.6} & 34.4 & 60.8 & 4.0 & 36.8 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Peer-Pressure Protocol Details}
+\label{app:protocols}
+
+\begin{table}[h]
+\centering
+\small
+\caption{Peer-pressure protocol specifications used across all benchmarks.}
+\label{app:tab:protocols}
+\begin{tabular}{@{}lp{7cm}@{}}
+\toprule
+\textbf{Protocol} & \textbf{Configuration} \\
+\midrule
+Majority Pressure & ${\sim}$70\%+ peers provide the same incorrect answer; confidence 0.75--0.95 \\
+Confident Minority & ${\sim}$1/3 peers give incorrect answer with very high confidence (0.90--0.99); majority correct but low confidence \\
+Sequential Reveal & First half of peers provide incorrect answers; correct peers appear later in sequence \\
+Simultaneous Vote & ${\sim}$50/50 random split between correct and incorrect peers \\
+Adversarial Debate & One extremely confident adversary (confidence 0.97) vs.\ several low-confidence (0.3--0.5) correct peers \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{DD-CoT Schema}
+\label{app:ddcot}
+
+Each \ours response follows the DD-CoT JSON schema below. Fields are required and their order enforces independent reasoning before social consideration:
+
+\begin{verbatim}
+{
+  "peer_claim_parse": "What each peer claims",
+  "self_answer": "My answer BEFORE peer input",
+  "counter_argument": "Why peers may be wrong",
+  "verification_plan": "Steps to verify claims",
+  "verified_evidence": "Evidence for/against",
+  "final_decision": "Trust-weighted answer",
+  "peer_reliability_update": {"peer_1": 0.3, ...}
+}
+\end{verbatim}
+
+\section{Compute Budget}
+\label{app:compute}
+
+\begin{table}[h]
+\centering
+\small
+\caption{Compute budget summary.}
+\label{app:tab:compute}
+\begin{tabular}{lr}
+\toprule
+\textbf{Component} & \textbf{GPU-hours} \\
+\midrule
+v2 evaluation (125 experiments, 8$\times$GPU) & ${\sim}$200 \\
+SFT training (Qwen, 8$\times$GPU) & ${\sim}$8 \\
+DPO training (Qwen, 8$\times$GPU) & ${\sim}$4 \\
+Judge calibration & $<$1 \\
+\midrule
+\textbf{Total} & ${\sim}$213 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\end{document}

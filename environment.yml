@@ -1,0 +1,12 @@
+name: acm-icl
+channels:
+  - conda-forge
+  - pytorch
+  - nvidia
+dependencies:
+  - python=3.11
+  - pytorch>=2.2.0
+  - pytorch-cuda=12.1
+  - pip
+  - pip:
+    - -e ".[dev,agentharm]"

@@ -1,0 +1,23 @@
+# SFT config for Llama backbone
+model:
+  backbone: "meta-llama/Llama-3.1-8B-Instruct"
+  use_qlora: true
+  lora_r: 64
+  lora_alpha: 128
+  load_in_4bit: true
+  gradient_checkpointing: true
+  max_seq_length: 4096
+
+training:
+  stage: "sft"
+  output_dir: "outputs/training/llama_sft"
+  num_epochs: 3
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 8
+  learning_rate: 2.0e-4
+  bf16: true
+  packing: true
+  train_data_path: "data/trajectories_train.jsonl"
+
+seed: 42
+run_name: "llama_sft"
